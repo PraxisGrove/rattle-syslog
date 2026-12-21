@@ -1,0 +1,3 @@
+module Lib {
+    // Public API specification for rattle-syslog (RFC 5424 & RFC 3164 Syslog, RFC 6587 TLS framing & SIEM CEF:0).
+}

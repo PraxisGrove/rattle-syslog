@@ -1,0 +1,627 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-syslog`: RFC 5424 Structured Syslog, RFC 3164 BSD Syslog, RFC 6587 TCP/TLS
+//! octet-counting framer, and SIEM Common Event Format (`CEF:0`) codec in pure Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyslogError {
+    MissingPriority,
+    InvalidPriority,
+    UnsupportedVersion,
+    MalformedHeader,
+    MalformedStructuredData,
+    IncompleteOctetFrame,
+    InvalidOctetLength,
+    InvalidUtf8,
+    MalformedCef,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SyslogFacility {
+    Kern = 0,
+    User = 1,
+    Mail = 2,
+    Daemon = 3,
+    Auth = 4,
+    Syslog = 5,
+    Lpr = 6,
+    News = 7,
+    Uucp = 8,
+    Cron = 9,
+    AuthPriv = 10,
+    Ftp = 11,
+    Ntp = 12,
+    Audit = 13,
+    Alert = 14,
+    Clock2 = 15,
+    Local0 = 16,
+    Local1 = 17,
+    Local2 = 18,
+    Local3 = 19,
+    Local4 = 20,
+    Local5 = 21,
+    Local6 = 22,
+    Local7 = 23,
+}
+
+impl SyslogFacility {
+    pub fn from_u8(v: u8) -> Result<SyslogFacility, SyslogError> {
+        match v {
+            0 => Ok(SyslogFacility::Kern),
+            1 => Ok(SyslogFacility::User),
+            2 => Ok(SyslogFacility::Mail),
+            3 => Ok(SyslogFacility::Daemon),
+            4 => Ok(SyslogFacility::Auth),
+            5 => Ok(SyslogFacility::Syslog),
+            6 => Ok(SyslogFacility::Lpr),
+            7 => Ok(SyslogFacility::News),
+            8 => Ok(SyslogFacility::Uucp),
+            9 => Ok(SyslogFacility::Cron),
+            10 => Ok(SyslogFacility::AuthPriv),
+            11 => Ok(SyslogFacility::Ftp),
+            12 => Ok(SyslogFacility::Ntp),
+            13 => Ok(SyslogFacility::Audit),
+            14 => Ok(SyslogFacility::Alert),
+            15 => Ok(SyslogFacility::Clock2),
+            16 => Ok(SyslogFacility::Local0),
+            17 => Ok(SyslogFacility::Local1),
+            18 => Ok(SyslogFacility::Local2),
+            19 => Ok(SyslogFacility::Local3),
+            20 => Ok(SyslogFacility::Local4),
+            21 => Ok(SyslogFacility::Local5),
+            22 => Ok(SyslogFacility::Local6),
+            23 => Ok(SyslogFacility::Local7),
+            _ => Err(SyslogError::InvalidPriority),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SyslogSeverity {
+    Emergency = 0,
+    Alert = 1,
+    Critical = 2,
+    Error = 3,
+    Warning = 4,
+    Notice = 5,
+    Informational = 6,
+    Debug = 7,
+}
+
+impl SyslogSeverity {
+    pub fn from_u8(v: u8) -> Result<SyslogSeverity, SyslogError> {
+        match v {
+            0 => Ok(SyslogSeverity::Emergency),
+            1 => Ok(SyslogSeverity::Alert),
+            2 => Ok(SyslogSeverity::Critical),
+            3 => Ok(SyslogSeverity::Error),
+            4 => Ok(SyslogSeverity::Warning),
+            5 => Ok(SyslogSeverity::Notice),
+            6 => Ok(SyslogSeverity::Informational),
+            7 => Ok(SyslogSeverity::Debug),
+            _ => Err(SyslogError::InvalidPriority),
+        }
+    }
+}
+
+#[inline]
+pub fn encode_pri(facility: SyslogFacility, severity: SyslogSeverity) -> u8 {
+    (facility as u8) * 8 + (severity as u8)
+}
+
+pub fn decode_pri(pri: u8) -> Result<(SyslogFacility, SyslogSeverity), SyslogError> {
+    if pri > 191 {
+        return Err(SyslogError::InvalidPriority);
+    }
+    Ok((
+        SyslogFacility::from_u8(pri / 8)?,
+        SyslogSeverity::from_u8(pri % 8)?,
+    ))
+}
+
+fn parse_pri_prefix(s: &str) -> Result<(SyslogFacility, SyslogSeverity, &str), SyslogError> {
+    if !s.starts_with('<') {
+        return Err(SyslogError::MissingPriority);
+    }
+    let gt = s.find('>').ok_or(SyslogError::MissingPriority)?;
+    if !(2..=4).contains(&gt) {
+        return Err(SyslogError::InvalidPriority);
+    }
+    let pri: u8 = s[1..gt].parse().map_err(|_| SyslogError::InvalidPriority)?;
+    let (fac, sev) = decode_pri(pri)?;
+    Ok((fac, sev, &s[gt + 1..]))
+}
+
+// ---------------------------------------------------------------------------
+// 1. RFC 5424 Structured Syslog
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuredDataElement {
+    pub sd_id: String,
+    pub params: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Syslog5424Message {
+    pub facility: SyslogFacility,
+    pub severity: SyslogSeverity,
+    pub timestamp: Option<String>,
+    pub hostname: Option<String>,
+    pub app_name: Option<String>,
+    pub proc_id: Option<String>,
+    pub msg_id: Option<String>,
+    pub structured_data: Vec<StructuredDataElement>,
+    pub message: Option<String>,
+}
+
+fn escape_sd_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for ch in v.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            ']' => out.push_str("\\]"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+impl Syslog5424Message {
+    pub fn encode(&self) -> String {
+        let pri = encode_pri(self.facility, self.severity);
+        let ts = self.timestamp.as_deref().unwrap_or("-");
+        let host = self.hostname.as_deref().unwrap_or("-");
+        let app = self.app_name.as_deref().unwrap_or("-");
+        let pid = self.proc_id.as_deref().unwrap_or("-");
+        let mid = self.msg_id.as_deref().unwrap_or("-");
+
+        let mut out = format!("<{}>1 {} {} {} {} {} ", pri, ts, host, app, pid, mid);
+        if self.structured_data.is_empty() {
+            out.push('-');
+        } else {
+            for elem in &self.structured_data {
+                out.push('[');
+                out.push_str(&elem.sd_id);
+                for (k, v) in &elem.params {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    out.push_str(&escape_sd_value(v));
+                    out.push('"');
+                }
+                out.push(']');
+            }
+        }
+        if let Some(ref msg) = self.message {
+            out.push(' ');
+            out.push_str(msg);
+        }
+        out
+    }
+
+    pub fn parse(raw: &str) -> Result<Syslog5424Message, SyslogError> {
+        let (facility, severity, rest) = parse_pri_prefix(raw)?;
+        let (ver, mut cur) = split_token(rest)?;
+        if ver != "1" {
+            return Err(SyslogError::UnsupportedVersion);
+        }
+        let (ts_tok, c1) = split_token(cur)?;
+        let (host_tok, c2) = split_token(c1)?;
+        let (app_tok, c3) = split_token(c2)?;
+        let (pid_tok, c4) = split_token(c3)?;
+        let (mid_tok, c5) = split_token(c4)?;
+        cur = c5;
+
+        let opt_tok = |t: &str| if t == "-" { None } else { Some(t.to_string()) };
+
+        let (structured_data, after_sd) = if let Some(after_nil) = cur.strip_prefix('-') {
+            (Vec::new(), after_nil)
+        } else if cur.starts_with('[') {
+            parse_structured_data_list(cur)?
+        } else {
+            return Err(SyslogError::MalformedStructuredData);
+        };
+
+        let message = if after_sd.is_empty() {
+            None
+        } else if let Some(m) = after_sd.strip_prefix(' ') {
+            Some(m.to_string())
+        } else {
+            return Err(SyslogError::MalformedHeader);
+        };
+
+        Ok(Syslog5424Message {
+            facility,
+            severity,
+            timestamp: opt_tok(ts_tok),
+            hostname: opt_tok(host_tok),
+            app_name: opt_tok(app_tok),
+            proc_id: opt_tok(pid_tok),
+            msg_id: opt_tok(mid_tok),
+            structured_data,
+            message,
+        })
+    }
+}
+
+fn split_token(s: &str) -> Result<(&str, &str), SyslogError> {
+    if s.is_empty() {
+        return Err(SyslogError::MalformedHeader);
+    }
+    if let Some(sp) = s.find(' ') {
+        if sp == 0 {
+            return Err(SyslogError::MalformedHeader);
+        }
+        Ok((&s[..sp], &s[sp + 1..]))
+    } else {
+        Ok((s, ""))
+    }
+}
+
+fn parse_structured_data_list(s: &str) -> Result<(Vec<StructuredDataElement>, &str), SyslogError> {
+    let mut elems = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+        let id_start = i;
+        while i < bytes.len() && bytes[i] != b' ' && bytes[i] != b']' {
+            i += 1;
+        }
+        if i == id_start || i >= bytes.len() {
+            return Err(SyslogError::MalformedStructuredData);
+        }
+        let sd_id = s[id_start..i].to_string();
+        let mut params = Vec::new();
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+            let k_start = i;
+            while i < bytes.len() && bytes[i] != b'=' {
+                i += 1;
+            }
+            if i == k_start || i + 1 >= bytes.len() || bytes[i + 1] != b'"' {
+                return Err(SyslogError::MalformedStructuredData);
+            }
+            let key = s[k_start..i].to_string();
+            i += 2; // skip ="
+            let mut val = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let esc = bytes[i + 1];
+                    if esc == b'"' || esc == b'\\' || esc == b']' {
+                        val.push(esc as char);
+                    } else {
+                        val.push('\\');
+                        val.push(esc as char);
+                    }
+                    i += 2;
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    closed = true;
+                    break;
+                } else {
+                    let ch = s[i..].chars().next().unwrap();
+                    val.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            if !closed {
+                return Err(SyslogError::MalformedStructuredData);
+            }
+            params.push((key, val));
+        }
+        if i >= bytes.len() || bytes[i] != b']' {
+            return Err(SyslogError::MalformedStructuredData);
+        }
+        i += 1;
+        elems.push(StructuredDataElement { sd_id, params });
+    }
+    if elems.is_empty() {
+        return Err(SyslogError::MalformedStructuredData);
+    }
+    Ok((elems, &s[i..]))
+}
+
+// ---------------------------------------------------------------------------
+// 2. RFC 3164 BSD Syslog
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Syslog3164Message {
+    pub facility: SyslogFacility,
+    pub severity: SyslogSeverity,
+    pub timestamp: String,
+    pub hostname: String,
+    pub tag: String,
+    pub pid: Option<String>,
+    pub content: String,
+}
+
+impl Syslog3164Message {
+    pub fn encode(&self) -> String {
+        let pri = encode_pri(self.facility, self.severity);
+        if let Some(ref pid) = self.pid {
+            format!(
+                "<{}>{} {} {}[{}]: {}",
+                pri, self.timestamp, self.hostname, self.tag, pid, self.content
+            )
+        } else {
+            format!(
+                "<{}>{} {} {}: {}",
+                pri, self.timestamp, self.hostname, self.tag, self.content
+            )
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Syslog3164Message, SyslogError> {
+        let (facility, severity, rest) = parse_pri_prefix(raw)?;
+        if rest.len() < 16 {
+            return Err(SyslogError::MalformedHeader);
+        }
+        let timestamp = rest[..15].to_string();
+        let after_ts = rest[15..].strip_prefix(' ').ok_or(SyslogError::MalformedHeader)?;
+        let (hostname_str, after_host) = split_token(after_ts)?;
+        let colon = after_host.find(": ").ok_or(SyslogError::MalformedHeader)?;
+        let tag_raw = &after_host[..colon];
+        let content = after_host[colon + 2..].to_string();
+        let (tag, pid) = if let Some(b_open) = tag_raw.find('[') {
+            if let Some(inner) = tag_raw[b_open + 1..].strip_suffix(']') {
+                (tag_raw[..b_open].to_string(), Some(inner.to_string()))
+            } else {
+                (tag_raw.to_string(), None)
+            }
+        } else {
+            (tag_raw.to_string(), None)
+        };
+        Ok(Syslog3164Message {
+            facility,
+            severity,
+            timestamp,
+            hostname: hostname_str.to_string(),
+            tag,
+            pid,
+            content,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. RFC 6587 TCP / TLS Octet-Counting Framer
+// ---------------------------------------------------------------------------
+
+pub fn encode_rfc6587_octet_counted(msg: &str) -> Vec<u8> {
+    let prefix = format!("{} ", msg.len());
+    let mut out = Vec::with_capacity(prefix.len() + msg.len());
+    out.extend_from_slice(prefix.as_bytes());
+    out.extend_from_slice(msg.as_bytes());
+    out
+}
+
+pub fn decode_rfc6587_stream(wire: &[u8]) -> Result<Vec<String>, SyslogError> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let sp_rel = wire[pos..]
+            .iter()
+            .position(|&b| b == b' ')
+            .ok_or(SyslogError::IncompleteOctetFrame)?;
+        if sp_rel == 0 || sp_rel > 10 {
+            return Err(SyslogError::InvalidOctetLength);
+        }
+        let len_str =
+            std::str::from_utf8(&wire[pos..pos + sp_rel]).map_err(|_| SyslogError::InvalidOctetLength)?;
+        let msg_len: usize = len_str.parse().map_err(|_| SyslogError::InvalidOctetLength)?;
+        let msg_start = pos + sp_rel + 1;
+        if wire.len() - msg_start < msg_len {
+            return Err(SyslogError::IncompleteOctetFrame);
+        }
+        let s = std::str::from_utf8(&wire[msg_start..msg_start + msg_len])
+            .map_err(|_| SyslogError::InvalidUtf8)?
+            .to_string();
+        out.push(s);
+        pos = msg_start + msg_len;
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// 4. SIEM Common Event Format (`CEF:0`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CefEvent {
+    pub device_vendor: String,
+    pub device_product: String,
+    pub device_version: String,
+    pub event_class_id: String,
+    pub name: String,
+    pub severity: u8,
+    pub extensions: Vec<(String, String)>,
+}
+
+fn escape_cef_header(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_cef_ext_val(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '=' => out.push_str("\\="),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+impl CefEvent {
+    pub fn encode(&self) -> String {
+        let mut out = format!(
+            "CEF:0|{}|{}|{}|{}|{}|{}|",
+            escape_cef_header(&self.device_vendor),
+            escape_cef_header(&self.device_product),
+            escape_cef_header(&self.device_version),
+            escape_cef_header(&self.event_class_id),
+            escape_cef_header(&self.name),
+            self.severity
+        );
+        for (idx, (k, v)) in self.extensions.iter().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&escape_cef_ext_val(v));
+        }
+        out
+    }
+
+    pub fn parse(raw: &str) -> Result<CefEvent, SyslogError> {
+        let body = raw.strip_prefix("CEF:0|").ok_or(SyslogError::MalformedCef)?;
+        let mut fields = Vec::with_capacity(6);
+        let mut cur = String::new();
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() && fields.len() < 6 {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                cur.push(bytes[i + 1] as char);
+                i += 2;
+            } else if bytes[i] == b'|' {
+                fields.push(std::mem::take(&mut cur));
+                i += 1;
+            } else {
+                let ch = body[i..].chars().next().unwrap();
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        if fields.len() != 6 {
+            return Err(SyslogError::MalformedCef);
+        }
+        let severity: u8 = fields[5].parse().map_err(|_| SyslogError::MalformedCef)?;
+        let ext_raw = &body[i..];
+        let mut extensions = Vec::new();
+        if !ext_raw.trim().is_empty() {
+            for tok in ext_raw.split(' ') {
+                if tok.is_empty() {
+                    continue;
+                }
+                if let Some(eq) = tok.find('=') {
+                    let k = tok[..eq].to_string();
+                    let v_raw = &tok[eq + 1..];
+                    let mut v = String::new();
+                    let vb = v_raw.as_bytes();
+                    let mut j = 0usize;
+                    while j < vb.len() {
+                        if vb[j] == b'\\' && j + 1 < vb.len() {
+                            match vb[j + 1] {
+                                b'n' => v.push('\n'),
+                                b'r' => v.push('\r'),
+                                other => v.push(other as char),
+                            }
+                            j += 2;
+                        } else {
+                            let ch = v_raw[j..].chars().next().unwrap();
+                            v.push(ch);
+                            j += ch.len_utf8();
+                        }
+                    }
+                    extensions.push((k, v));
+                }
+            }
+        }
+
+        Ok(CefEvent {
+            device_vendor: fields[0].clone(),
+            device_product: fields[1].clone(),
+            device_version: fields[2].clone(),
+            event_class_id: fields[3].clone(),
+            name: fields[4].clone(),
+            severity,
+            extensions,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc5424_rfc3164_rfc6587_and_siem_cef_roundtrip() {
+        let cef = CefEvent {
+            device_vendor: "PraxisGrove".to_string(),
+            device_product: "ModelAudit|Gateway".to_string(),
+            device_version: "1.2".to_string(),
+            event_class_id: "FINGERPRINT_MISMATCH".to_string(),
+            name: "Model Drift Detected".to_string(),
+            severity: 8,
+            extensions: vec![
+                ("src".to_string(), "198.51.100.7".to_string()),
+                ("reason".to_string(), "jsd=0.41".to_string()),
+            ],
+        };
+        let cef_wire = cef.encode();
+        assert_eq!(CefEvent::parse(&cef_wire).unwrap(), cef);
+
+        let msg5424 = Syslog5424Message {
+            facility: SyslogFacility::Local4,
+            severity: SyslogSeverity::Notice,
+            timestamp: Some("2026-12-21T16:20:00Z".to_string()),
+            hostname: Some("gw-edge-01.example.org".to_string()),
+            app_name: Some("auditd".to_string()),
+            proc_id: Some("4120".to_string()),
+            msg_id: Some("AUDIT42".to_string()),
+            structured_data: vec![StructuredDataElement {
+                sd_id: "meta@32473".to_string(),
+                params: vec![
+                    ("req".to_string(), "req_\"99\"]\\ok".to_string()),
+                    ("verdict".to_string(), "MISMATCH".to_string()),
+                ],
+            }],
+            message: Some(cef_wire),
+        };
+        let s5424 = msg5424.encode();
+        assert!(s5424.starts_with("<165>1 2026-12-21T16:20:00Z "));
+        assert_eq!(Syslog5424Message::parse(&s5424).unwrap(), msg5424);
+
+        let msg3164 = Syslog3164Message {
+            facility: SyslogFacility::AuthPriv,
+            severity: SyslogSeverity::Warning,
+            timestamp: "Dec 21 16:20:00".to_string(),
+            hostname: "gw-edge-01".to_string(),
+            tag: "sshd".to_string(),
+            pid: Some("991".to_string()),
+            content: "Invalid key fingerprint".to_string(),
+        };
+        assert_eq!(Syslog3164Message::parse(&msg3164.encode()).unwrap(), msg3164);
+
+        // RFC 6587 multi-frame TCP/TLS stream with embedded newline
+        let mut tls_stream = encode_rfc6587_octet_counted(&s5424);
+        tls_stream.extend_from_slice(&encode_rfc6587_octet_counted("line1\nline2"));
+        let frames = decode_rfc6587_stream(&tls_stream).unwrap();
+        assert_eq!(frames, vec![s5424, "line1\nline2".to_string()]);
+    }
+}
